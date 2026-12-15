@@ -766,7 +766,19 @@ function generateNewInvoice(payload) {
 
     var baseAmount = Number(config.Base_Fee_Amount) || 0;
     var discountPct = discount ? (Number(discount.Discount_Percentage) || 0) : 0;
-    var netAmount = Math.round((baseAmount * (1 - discountPct / 100)) * 100) / 100;
+        var netAmount = Math.round((baseAmount * (1 - discountPct / 100)) * 100) / 100;
+
+    // One-time fees (optional per invoice). Amounts always come from the Fee Config, never from the browser.
+    var registrationFee = payload.includeRegistrationFee ? (Number(config.Registration_Fee_Amount) || 0) : 0;
+    var kitFee = payload.includeKitFee ? (Number(config.Kit_Fee_Amount) || 0) : 0;
+    var totalDue = Math.round((netAmount + registrationFee + kitFee) * 100) / 100;
+
+    var invoiceHeaders = invoiceSheet.getRange(1, 1, 1, invoiceSheet.getLastColumn()).getValues()[0];
+    var regFeeColIdx = invoiceHeaders.indexOf("Registration_Fee_Amount");
+    var kitFeeColIdx = invoiceHeaders.indexOf("Kit_Fee_Amount");
+    if ((payload.includeRegistrationFee || payload.includeKitFee) && (regFeeColIdx === -1 || kitFeeColIdx === -1)) {
+      return { success: false, error: "Billing_Ledger_Invoices is missing the 'Registration_Fee_Amount' and/or 'Kit_Fee_Amount' column headers. Add them before charging one-time fees." };
+    }
 
     var cycleCalc = computeAdjustedCycleEndDate(
       payload.billingCycleStartDate,
@@ -789,7 +801,7 @@ function generateNewInvoice(payload) {
       netAmount,
       0,
       "None",
-      netAmount,
+      totalDue,
       0,
       "Unpaid",
       "",
@@ -799,12 +811,22 @@ function generateNewInvoice(payload) {
       ""
     ];
 
-    financeSS.getSheetByName("Billing_Ledger_Invoices").appendRow(row);
+    invoiceSheet.appendRow(row);
+
+    // Record the one-time fee breakdown by header name, so column order never matters
+    if (regFeeColIdx !== -1 && kitFeeColIdx !== -1) {
+      var newRowNum = invoiceSheet.getLastRow();
+      invoiceSheet.getRange(newRowNum, regFeeColIdx + 1).setValue(registrationFee);
+      invoiceSheet.getRange(newRowNum, kitFeeColIdx + 1).setValue(kitFee);
+    }
 
     return {
       success: true,
       invoiceId: invoiceId,
       netAmount: netAmount,
+      totalDue: totalDue,
+      registrationFee: registrationFee,
+      kitFee: kitFee,
       adjustedDueDate: Utilities.formatDate(cycleCalc.adjustedEndDate, tz, "yyyy-MM-dd"),
       leaveDaysApplied: cycleCalc.totalApprovedBreakDays
     };
@@ -926,6 +948,19 @@ function submitOnboardingApplication(formData) {
 
     sheet.appendRow(row);
 
+    // ✉️ Confirmation email to the parent (failure here never blocks the registration)
+    sendParentApplicationEmail({
+      Application_ID: applicationId,
+      Player_First_Name: formData.firstName,
+      Player_Last_Name: formData.lastName,
+      Parent_Name: formData.parentName,
+      Parent_Email: formData.parentEmail,
+      Target_Center_ID: formData.centerId,
+      Target_Batch_ID: formData.batchId,
+      Selected_Payment_Strategy: formData.paymentStrategy,
+      Preferred_Joining_Date: formData.preferredJoiningDate
+    }, "received", !!formData.isDemoMode);
+
     return { success: true, applicationId: applicationId };
   } catch (error) {
     return { success: false, error: error.toString() };
@@ -988,15 +1023,29 @@ function updateApplicationStatus(applicationId, newStatus, staffEmail, isDemoMod
 
     for (var r = 1; r < data.length; r++) {
       if (String(data[r][idIdx]) === String(applicationId)) {
+        var previousStatus = String(data[r][statusIdx] || "");
+        var appForEmail = {};
+        headers.forEach(function(h, i) { appForEmail[h] = data[r][i]; });
+
         sheet.getRange(r + 1, statusIdx + 1).setValue(newStatus);
         sheet.getRange(r + 1, staffIdx + 1).setValue(staffEmail);
+
+        // Only email the parent when the status actually changed (no duplicate emails)
+        var statusChanged = previousStatus !== String(newStatus);
 
         if (newStatus === "Approved") {
           var promotionResult = promoteApplicationToStudent(applicationId, staffEmail, isDemoMode);
           if (!promotionResult.success) {
             return { success: true, warning: "Status updated, but failed to create student profile: " + promotionResult.error };
           }
+          if (statusChanged) {
+            sendParentApplicationEmail(appForEmail, "approved", isDemoMode, { studentId: promotionResult.newStudentId });
+          }
           return { success: true, newStudentId: promotionResult.newStudentId };
+        }
+
+        if (statusChanged && (newStatus === "Rejected" || newStatus === "Waitlisted")) {
+          sendParentApplicationEmail(appForEmail, String(newStatus).toLowerCase(), isDemoMode);
         }
 
         return { success: true };
@@ -1679,6 +1728,15 @@ function generateInvoicePDF(invoiceId, isDemoMode) {
     var studentName = student ? student.First_Name + " " + student.Last_Name : inv.Student_ID;
     var balance = (Number(inv.Total_Due) || 0) - (Number(inv.Amount_Paid) || 0);
 
+    var regFeeOnInvoice = Number(inv.Registration_Fee_Amount) || 0;
+    var kitFeeOnInvoice = Number(inv.Kit_Fee_Amount) || 0;
+    var breakdownRows = "";
+    if (regFeeOnInvoice > 0 || kitFeeOnInvoice > 0) {
+      breakdownRows += '<div class="row"><span class="label">Tuition Fee (after discount)</span><span class="value">₹' + (Number(inv.Calculated_Net_Amount) || 0).toFixed(2) + '</span></div>';
+      if (regFeeOnInvoice > 0) breakdownRows += '<div class="row"><span class="label">Registration Fee</span><span class="value">₹' + regFeeOnInvoice.toFixed(2) + '</span></div>';
+      if (kitFeeOnInvoice > 0) breakdownRows += '<div class="row"><span class="label">Kit Fee</span><span class="value">₹' + kitFeeOnInvoice.toFixed(2) + '</span></div>';
+    }
+
     var html = `<!DOCTYPE html><html><head><meta charset="UTF-8">
     <title>Invoice ${inv.Invoice_ID}</title>
     <style>
@@ -1710,6 +1768,7 @@ function generateInvoicePDF(invoiceId, isDemoMode) {
     <div class="row"><span class="label">Student Name</span><span class="value">${studentName}</span></div>
     <div class="row"><span class="label">Student ID</span><span class="value">${inv.Student_ID}</span></div>
     <div class="row"><span class="label">Billing Period</span><span class="value">${formatInvoiceDate(inv.Billing_Cycle_Start_Date)} → ${formatInvoiceDate(inv.Billing_Cycle_End_Date)}</span></div>
+    ${breakdownRows}
     <div class="row"><span class="label">Total Due</span><span class="value">₹${Number(inv.Total_Due).toFixed(2)}</span></div>
     <div class="row"><span class="label">Amount Paid</span><span class="value">₹${Number(inv.Amount_Paid).toFixed(2)}</span></div>
     <div class="total-row row"><span class="label">Balance</span><span class="value" style="color:${balance > 0 ? '#dc2626' : '#166534'};">₹${balance.toFixed(2)}</span></div>
@@ -3368,6 +3427,138 @@ function deleteBatch(batchId, staffEmail, isDemoMode) {
     }
     return { success: false, error: "Batch not found." };
   } catch (error) {
+    return { success: false, error: error.toString() };
+  }
+}
+// ========================================================================
+// ✉️ PARENT EMAIL NOTIFICATIONS — registration received / approved / rejected / waitlisted
+// ========================================================================
+
+// Demo mode uses fake parent emails, so emails are skipped there by default.
+// Set this to true temporarily if you want to test the emails while in Demo mode.
+const SEND_PARENT_EMAILS_IN_DEMO = false;
+
+function escapeHtmlForEmail(value) {
+  return String(value === undefined || value === null ? "" : value)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function formatEmailDate(value) {
+  if (!value) return "";
+  var d = (value instanceof Date) ? value : new Date(value);
+  if (isNaN(d.getTime())) return String(value);
+  return Utilities.formatDate(d, GLOBAL_SYSTEM_CONFIG.GLOBAL_TIMEZONE, "dd MMM yyyy");
+}
+
+function lookupCenterAndBatchNames(centerId, batchId, isDemoMode) {
+  var result = { centerName: centerId || "", batchName: batchId || "" };
+  try {
+    var hubId = isDemoMode ? GLOBAL_SYSTEM_CONFIG.DEMO_CORE_HUB_ID : GLOBAL_SYSTEM_CONFIG.CORE_HUB_ID;
+    var hubSS = SpreadsheetApp.openById(hubId);
+    var facilities = parseSheetToObjects(hubSS.getSheetByName("Facilities_Matrix").getDataRange().getValues());
+    var batches = parseSheetToObjects(hubSS.getSheetByName("Batches_Registry").getDataRange().getValues());
+    var c = facilities.find(function(f) { return String(f.Center_ID) === String(centerId); });
+    var b = batches.find(function(x) { return String(x.Batch_ID) === String(batchId); });
+    if (c && c.Center_Name) result.centerName = c.Center_Name;
+    if (b && b.Batch_Name) result.batchName = b.Batch_Name;
+  } catch (e) {
+    Logger.log("Center/Batch name lookup failed: " + e.toString());
+  }
+  return result;
+}
+
+function buildParentEmailHtml(branding, headline, bodyHtml) {
+  return '<div style="font-family:-apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, sans-serif; max-width:480px; margin:0 auto; padding:24px; background:' + branding.Color_Light + ';">' +
+    '<div style="text-align:center; margin-bottom:20px;">' +
+      (branding.Logo_URL ? '<img src="' + branding.Logo_URL + '" alt="' + escapeHtmlForEmail(branding.Academy_Name) + '" style="max-height:48px; margin-bottom:8px;">' : '') +
+      '<h2 style="color:' + branding.Color_Primary + '; margin:0;">' + escapeHtmlForEmail(branding.Academy_Name) + '</h2>' +
+    '</div>' +
+    '<div style="background:white; border-radius:12px; padding:20px; border:1px solid ' + branding.Color_Border + ';">' +
+      '<h3 style="margin-top:0; color:#1e293b;">' + headline + '</h3>' +
+      bodyHtml +
+    '</div>' +
+    '<p style="text-align:center; font-size:11px; color:#94a3b8; margin-top:16px;">' + escapeHtmlForEmail(branding.Academy_Name) + ' Management Suite</p>' +
+  '</div>';
+}
+
+/**
+ * emailType: "received" | "approved" | "rejected" | "waitlisted"
+ * app: object with Application_ID, Player_First_Name, Player_Last_Name, Parent_Name, Parent_Email,
+ *      Target_Center_ID, Target_Batch_ID, Selected_Payment_Strategy, Preferred_Joining_Date
+ * extra: optional { studentId }
+ * Never throws — returns { success, skipped?, error? } so callers can ignore failures safely.
+ */
+function sendParentApplicationEmail(app, emailType, isDemoMode, extra) {
+  try {
+    if (isDemoMode && !SEND_PARENT_EMAILS_IN_DEMO) return { success: false, skipped: true };
+
+    var to = String(app.Parent_Email || "").trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return { success: false, error: "No valid parent email on file." };
+
+    var branding = getBrandingConfig("default");
+    var names = lookupCenterAndBatchNames(app.Target_Center_ID, app.Target_Batch_ID, isDemoMode);
+    var playerName = ((app.Player_First_Name || "") + " " + (app.Player_Last_Name || "")).trim();
+    var parentName = escapeHtmlForEmail(app.Parent_Name || "Parent/Guardian");
+    var safePlayer = escapeHtmlForEmail(playerName);
+    var joiningDate = formatEmailDate(app.Preferred_Joining_Date);
+    var studentId = extra && extra.studentId ? extra.studentId : "";
+
+    var detailsHtml =
+      '<div style="background:' + branding.Color_Light + '; border-radius:8px; padding:14px; margin:16px 0; font-size:14px; color:#1e293b; line-height:1.7;">' +
+        '<div>Reference: <strong>' + escapeHtmlForEmail(app.Application_ID) + '</strong></div>' +
+        '<div>Player: <strong>' + safePlayer + '</strong></div>' +
+        '<div>Center: <strong>' + escapeHtmlForEmail(names.centerName) + '</strong></div>' +
+        '<div>Batch: <strong>' + escapeHtmlForEmail(names.batchName) + '</strong></div>' +
+        (joiningDate ? '<div>Preferred joining date: <strong>' + joiningDate + '</strong></div>' : '') +
+        (studentId ? '<div>Student ID: <strong>' + escapeHtmlForEmail(studentId) + '</strong></div>' : '') +
+      '</div>';
+
+    var para = function(text) { return '<p style="font-size:14px; color:#334155; line-height:1.6;">' + text + '</p>'; };
+    var subject, headline, bodyHtml;
+
+    if (emailType === "received") {
+      subject = branding.Academy_Name + " — Registration Received for " + playerName;
+      headline = "Registration received";
+      var paymentNote = (app.Selected_Payment_Strategy === "Pay_Now")
+        ? "You chose to pay now. Our team will verify your payment and confirm."
+        : "You chose to pay later. Our team will be in touch about payment.";
+      bodyHtml = para("Dear " + parentName + ",") +
+        para("Thank you for registering <strong>" + safePlayer + "</strong> with " + escapeHtmlForEmail(branding.Academy_Name) + ". We have received your application.") +
+        detailsHtml + para(paymentNote) +
+        para("Our team will review your application and you will receive another email once a decision has been made.");
+
+    } else if (emailType === "approved") {
+      subject = branding.Academy_Name + " — Application Approved for " + playerName;
+      headline = "Application approved";
+      bodyHtml = para("Dear " + parentName + ",") +
+        para("We are pleased to confirm that the application for <strong>" + safePlayer + "</strong> has been <strong>approved</strong>. Welcome to " + escapeHtmlForEmail(branding.Academy_Name) + "!") +
+        detailsHtml +
+        para("Our team will contact you shortly with the next steps, including fee payment details.");
+
+    } else if (emailType === "rejected") {
+      subject = branding.Academy_Name + " — Application Update for " + playerName;
+      headline = "Application update";
+      bodyHtml = para("Dear " + parentName + ",") +
+        para("Thank you for your interest in " + escapeHtmlForEmail(branding.Academy_Name) + ". Unfortunately, we are unable to offer a place to <strong>" + safePlayer + "</strong> at this time.") +
+        detailsHtml +
+        para("If you have any questions, please contact the academy directly.");
+
+    } else if (emailType === "waitlisted") {
+      subject = branding.Academy_Name + " — Application Waitlisted for " + playerName;
+      headline = "You are on the waitlist";
+      bodyHtml = para("Dear " + parentName + ",") +
+        para("Thank you for registering <strong>" + safePlayer + "</strong>. The batch is currently full, so your application has been placed on our <strong>waitlist</strong>.") +
+        detailsHtml +
+        para("We will contact you as soon as a place becomes available.");
+
+    } else {
+      return { success: false, error: "Unknown email type: " + emailType };
+    }
+
+    MailApp.sendEmail({ to: to, subject: subject, htmlBody: buildParentEmailHtml(branding, headline, bodyHtml) });
+    return { success: true };
+  } catch (error) {
+    Logger.log("Parent email failed (" + emailType + "): " + error.toString());
     return { success: false, error: error.toString() };
   }
 }
