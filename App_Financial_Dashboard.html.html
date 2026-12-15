@@ -130,7 +130,7 @@
         </div>
             <div class="form-group" style="margin-top: 12px;">
                 <label>Select Fee Configuration *</label>
-                <select id="feeConfigSelect">
+                <select id="feeConfigSelect" onchange="refreshOneTimeFeeOptions(true)">
                     <option value="">-- Select Fee Config --</option>
                 </select>
             </div>
@@ -139,6 +139,52 @@
                 <select id="discountSelect">
                     <option value="">-- No Discount --</option>
                 </select>
+            </div>
+            <div class="form-group" style="margin-top: 12px;">
+                <label>One-time Fees</label>
+                <label style="display:flex; align-items:center; gap:10px; cursor:pointer; font-size:13px; font-weight:500; text-transform:none; margin-top:6px; color:#334155;">
+                    <input type="checkbox" id="includeRegistrationFee" class="kemp-check">
+                    <span id="includeRegistrationFeeLabel">Registration Fee</span>
+                </label>
+                <label style="display:flex; align-items:center; gap:10px; cursor:pointer; font-size:13px; font-weight:500; text-transform:none; margin-top:6px; color:#334155;">
+                    <input type="checkbox" id="includeKitFee" class="kemp-check">
+                    <span id="includeKitFeeLabel">Kit Fee</span>
+                </label>
+                <div id="oneTimeFeesHint" style="font-size:11px; color:#94a3b8; margin-top:6px;"></div>
+                <style>
+                    input.kemp-check {
+                        -webkit-appearance: none !important;
+                        appearance: none !important;
+                        width: 20px !important;
+                        height: 20px !important;
+                        min-width: 20px !important;
+                        padding: 0 !important;
+                        margin: 0 !important;
+                        border: 2px solid #cbd5e1 !important;
+                        border-radius: 5px !important;
+                        background: white !important;
+                        box-shadow: none !important;
+                        outline: none !important;
+                        cursor: pointer;
+                        position: relative;
+                        flex-shrink: 0;
+                        transition: all 0.15s ease;
+                    }
+                    input.kemp-check:hover:not(:disabled) { border-color: #16a34a !important; }
+                    input.kemp-check:checked { background: #16a34a !important; border-color: #16a34a !important; }
+                    input.kemp-check:checked::after {
+                        content: "";
+                        position: absolute;
+                        left: 50%;
+                        top: 45%;
+                        width: 5px;
+                        height: 10px;
+                        border: solid white;
+                        border-width: 0 2px 2px 0;
+                        transform: translate(-50%, -50%) rotate(45deg);
+                    }
+                    input.kemp-check:disabled { opacity: 0.45; cursor: not-allowed; }
+                </style>
             </div>
             <div class="form-group" style="margin-top: 12px;">
                 <label>Billing Cycle Start Date *</label>
@@ -662,6 +708,7 @@ function loadDashboardContext() {
             populateInvoiceReportCenters();
             populateFeeConfigDropdown();
             populateDiscountDropdown();
+            refreshOneTimeFeeOptions(true);
             renderInvoiceList();
             renderFeeConfigList();
             renderDiscountList();
@@ -810,11 +857,17 @@ function handleInvoiceStudentSearchInput() {
     const searchEl = document.getElementById('studentSearchDisplay');
     const hiddenEl = document.getElementById('studentSelect');
     const suggestionsEl = document.getElementById('studentSearchSuggestions');
-    const query = searchEl.value.trim().toLowerCase();
-
-    hiddenEl.value = '';
-
     const options = window.invoiceStudentSearchOptions || [];
+    // Only clear the chosen student if the typed text no longer matches them
+    const currentlyChosen = options.find(o => o.id === hiddenEl.value);
+    const stillMatchesChosen = !!currentlyChosen && currentlyChosen.label === searchEl.value;
+    const query = stillMatchesChosen ? '' : searchEl.value.trim().toLowerCase();
+
+    if (!stillMatchesChosen) {
+        hiddenEl.value = '';
+        refreshOneTimeFeeOptions(true);
+    }
+
     if (options.length === 0) {
         suggestionsEl.innerHTML = '<div style="padding:10px 14px; font-size:13px; color:#94a3b8;">Select a Center and Batch first.</div>';
         suggestionsEl.style.display = 'block';
@@ -846,6 +899,50 @@ function selectInvoiceStudentResult(studentId, label) {
     document.getElementById('studentSearchDisplay').value = label;
     document.getElementById('studentSelect').value = studentId;
     document.getElementById('studentSearchSuggestions').style.display = 'none';
+
+    // Reset to today first so a previous student's joining date never carries over
+    document.getElementById('cycleStartDate').value = toDateInputValue(new Date());
+    prefillCycleStartFromJoiningDate();   // had stopped being called when the dropdown became searchable
+    refreshOneTimeFeeOptions(true);
+}
+
+// 💳 NEW: One-time fees (registration + kit) on the Generate Invoice form
+function refreshOneTimeFeeOptions(applyDefaults) {
+    const regCb = document.getElementById('includeRegistrationFee');
+    const kitCb = document.getElementById('includeKitFee');
+    const regLabel = document.getElementById('includeRegistrationFeeLabel');
+    const kitLabel = document.getElementById('includeKitFeeLabel');
+    const hintEl = document.getElementById('oneTimeFeesHint');
+    if (!regCb || !kitCb || !contextPayload) return;
+
+    const configId = document.getElementById('feeConfigSelect').value;
+    const studentId = document.getElementById('studentSelect').value;
+    const config = configId ? (contextPayload.feeConfigs || []).find(c => c.Config_ID === configId) : null;
+    const regFee = config ? (Number(config.Registration_Fee_Amount) || 0) : 0;
+    const kitFee = config ? (Number(config.Kit_Fee_Amount) || 0) : 0;
+
+    regLabel.innerText = !config ? 'Registration Fee'
+        : (regFee > 0 ? `Registration Fee (₹${regFee.toFixed(2)})` : 'Registration Fee (not set in this Fee Config)');
+    kitLabel.innerText = !config ? 'Kit Fee'
+        : (kitFee > 0 ? `Kit Fee (₹${kitFee.toFixed(2)})` : 'Kit Fee (not set in this Fee Config)');
+
+    regCb.disabled = regFee <= 0;
+    kitCb.disabled = kitFee <= 0;
+    if (regFee <= 0) regCb.checked = false;
+    if (kitFee <= 0) kitCb.checked = false;
+
+    if (!applyDefaults) return;
+
+    hintEl.innerText = '';
+    if (!studentId) { regCb.checked = false; kitCb.checked = false; return; }
+
+    const priorInvoices = (contextPayload.invoices || []).filter(inv => String(inv.Student_ID) === String(studentId));
+    const isFirstInvoice = priorInvoices.length === 0;
+    regCb.checked = isFirstInvoice && regFee > 0;
+    kitCb.checked = isFirstInvoice && kitFee > 0;
+    hintEl.innerText = isFirstInvoice
+        ? 'First invoice for this student — one-time fees are ticked by default.'
+        : 'This student already has invoice(s) — one-time fees are not ticked by default. Tick them for a re-registration or replacement kit.';
 }
 
 document.addEventListener('click', function(e) {
@@ -896,6 +993,11 @@ function previewInvoice() {
     const discountPct = discount ? Number(discount.Discount_Percentage) : 0;
     const netAmount = Math.round((baseAmount * (1 - discountPct / 100)) * 100) / 100;
 
+    // One-time fees (optional) — amounts come from the selected Fee Config
+    const regFee = document.getElementById('includeRegistrationFee').checked ? (Number(config.Registration_Fee_Amount) || 0) : 0;
+    const kitFee = document.getElementById('includeKitFee').checked ? (Number(config.Kit_Fee_Amount) || 0) : 0;
+    const totalDue = Math.round((netAmount + regFee + kitFee) * 100) / 100;
+
     // Find this student's most recent previous invoice (by cycle end date) so we only
     // count leave that finished AFTER that cycle closed — not leave already accounted for.
     const priorInvoices = (contextPayload.invoices || []).filter(inv => inv.Student_ID === studentId);
@@ -921,11 +1023,20 @@ function previewInvoice() {
     const adjustedEnd = new Date(baseEnd.getTime());
     adjustedEnd.setDate(adjustedEnd.getDate() + totalBreakDays);
 
+    const priorRegInvoice = regFee > 0 ? priorInvoices.find(inv => (Number(inv.Registration_Fee_Amount) || 0) > 0) : null;
+    const regWarningHtml = priorRegInvoice
+        ? `<div style="margin-top:8px; padding:8px 10px; background:#fffbeb; border:1px solid #fef08a; border-radius:8px; color:#92400e; font-size:12px;">⚠️ A registration fee was already charged on ${priorRegInvoice.Invoice_ID}. Untick it unless this is a re-registration after a break.</div>`
+        : '';
+
     document.getElementById('invoicePreviewBox').style.display = 'block';
     document.getElementById('invoicePreviewContent').innerHTML = `
         <div>Base Amount: <strong>₹${baseAmount.toFixed(2)}</strong></div>
         <div>Discount Applied: <strong>${discount ? discount.Discount_Name + ' (' + discountPct + '%)' : 'None'}</strong></div>
-        <div>Net Amount Due: <strong>₹${netAmount.toFixed(2)}</strong></div>
+        <div>Tuition after discount: <strong>₹${netAmount.toFixed(2)}</strong></div>
+        ${regFee > 0 ? `<div>Registration Fee: <strong>₹${regFee.toFixed(2)}</strong></div>` : ''}
+        ${kitFee > 0 ? `<div>Kit Fee: <strong>₹${kitFee.toFixed(2)}</strong></div>` : ''}
+        <div style="margin-top:4px;">Total Amount Due: <strong>₹${totalDue.toFixed(2)}</strong></div>
+        ${regWarningHtml}
         <div style="margin-top:8px;">Base Due Date: <strong>${baseEnd.toISOString().split('T')[0]}</strong></div>
         <div>Approved Leave Days Applied: <strong>${totalBreakDays}</strong></div>
         <div>Adjusted Due Date: <strong>${adjustedEnd.toISOString().split('T')[0]}</strong></div>
@@ -956,11 +1067,13 @@ function generateInvoice() {
             btn.disabled = false;
             btn.innerText = "✅ Generate Invoice";
             if (result.success) {
-                alert("Invoice generated!\nDue: " + result.adjustedDueDate + "\nAmount: ₹" + result.netAmount);
+                alert("Invoice generated!\nDue: " + result.adjustedDueDate + "\nAmount: ₹" + result.totalDue);
                 document.getElementById('invoicePreviewBox').style.display = 'none';
                 document.getElementById('studentSelect').value = '';
+                document.getElementById('studentSearchDisplay').value = '';
                 document.getElementById('feeConfigSelect').value = '';
                 document.getElementById('discountSelect').value = '';
+                refreshOneTimeFeeOptions(true);
                 loadDashboardContext();
             } else {
                 alert("Error: " + result.error);
@@ -976,6 +1089,8 @@ function generateInvoice() {
             configId: configId,
             discountId: discountId,
             billingCycleStartDate: startDate,
+            includeRegistrationFee: document.getElementById('includeRegistrationFee').checked,
+            includeKitFee: document.getElementById('includeKitFee').checked,
             staffEmail: verifiedStaffEmail,
             isDemoMode: currentSystemIsDemoMode
         });
